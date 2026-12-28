@@ -9,6 +9,9 @@
 #    log file will be written to: /data/project/pp/compact_csvs.log
 
 require "bundler/inline"
+require "fileutils"
+require "pathname"
+require "tempfile"
 
 gemfile do
   source "https://rubygems.org"
@@ -130,62 +133,17 @@ class OrigFiles
   end
 end
 
-class CsvColumn
-  attr_reader :name, :values
-
-  def initialize(name, values)
-    @name = name
-    @values = values.uniq
-  end
-
-  def empty?
-    vals = values.dup.compact
-    return true if vals.empty?
-    return true if vals == [""]
-  end
-
-  def populated?
-    vals = values.dup.compact
-    return false if vals.empty?
-
-    vals.delete("")
-    return false if vals.empty?
-
-    true
-  end
-end
-
 class CsvFile
-  attr_reader :path, :name, :col_ct, :empty_ct, :pop_ct
+  OPTIONS = {
+    headers: true, converters: [:stripplus], skip_blanks: true, empty_value: nil
+  }.freeze
+
+  attr_reader :path, :name, :column_names, :empty_columns, :populated_columns
+
   def initialize(path)
     @path = path
-    @name = @path.basename
-  end
-
-  def columns
-    @columns ||= column_names.map do |colname|
-      CsvColumn.new(colname, table[colname])
-    end
-  end
-
-  def column_names
-    @column_names ||= table.headers
-  end
-
-  def column_summary
-    puts name
-    puts "  Total columns: #{column_names.length}"
-    puts "  Populated: #{populated_columns.length}"
-    puts "  Empty: #{empty_columns.length}"
-    puts ""
-  end
-
-  def compact
-    @compact ||= build_compact
-  end
-
-  def empty_columns
-    @empty_columns ||= columns.select(&:empty?).map(&:name)
+    @name = path.basename
+    scan_columns
   end
 
   def empty_table?
@@ -196,45 +154,55 @@ class CsvFile
     !empty_table?
   end
 
-  def populated_columns
-    @populated_columns ||= columns.select(&:populated?).map(&:name)
-  end
-
   def summarize_compaction
-    "#{name} : #{pop_ct} of #{col_ct} columns written to new file "\
-      "(#{empty_ct} empty columns omitted)"
-  end
-
-  def table
-    @table ||= parse_table
+    "#{name} : #{populated_columns.length} of #{column_names.length} columns "\
+      "written to new file (#{empty_columns.length} empty columns omitted)"
   end
 
   def write_compact(dir)
-    outpath = "#{dir}/#{name}"
-    CSV.open(outpath, "w") do |csv|
-      csv << compact.headers
-      compact.each{ |row| csv << row }
+    outpath = File.join(dir, name)
+    if File.identical?(path, outpath)
+      # Keep the source readable until the second pass has finished.
+      Tempfile.create do |tmp|
+        write_rows(tmp)
+        tmp.rewind
+        IO.copy_stream(tmp, outpath)
+      end
+    else
+      File.open(outpath, "w"){ |out| write_rows(out) }
     end
     puts summarize_compaction
   end
 
   private
 
-  def build_compact
-    @col_ct = column_names.length
-    @empty_ct = empty_columns.length
-    @pop_ct = populated_columns.length
+  # Keep only column metadata between passes. A column can first be
+  # populated on the very last row, so we cannot write the header yet.
+  def scan_columns
+    puts "Parsing #{name}..."
+    populated = []
+    @column_names = []
+    CSV.foreach(path, **OPTIONS) do |row|
+      @column_names = row.headers if row.size > column_names.size
+      row.fields.each_with_index do |value, index|
+        populated[index] = true unless value.nil? || value.empty?
+      end
+    end
 
-    empty_columns.each{ |colname| table.delete(colname) }
-    table.by_row!
+    @indices, omitted = column_names.each_index.partition{ |i| populated[i] }
+    @populated_columns = column_names.values_at(*@indices)
+    @empty_columns = column_names.values_at(*omitted)
   end
 
-  def parse_table
-    puts "Parsing #{name}..."
-    CSV.parse(File.read(path.to_s), headers: true, converters: [:stripplus],
-              skip_blanks: true, empty_value: nil).by_col!
+  def write_rows(out)
+    csv = CSV.new(out)
+    csv << populated_columns
+    CSV.foreach(path, **OPTIONS) do |row|
+      csv << row.fields.values_at(*@indices)
+    end
   end
 end
 
-c = Compacter.new(input: orig_path, output: compact_path)
-c.compact
+if $PROGRAM_NAME == __FILE__
+  Compacter.new(input: orig_path, output: compact_path).compact
+end
